@@ -1,6 +1,10 @@
-"""缓存规格、物理布局、设备存储与组内编号管理。"""
+"""缓存规格、物理布局、设备存储、组内编号与请求资源管理。"""
 
 from .block_allocator import BlockAllocator, FreeBlockQueue, KVCacheBlock
+from .coordinator import CacheAllocation, CacheCoordinator
+from .full_attention_manager import FullAttentionManager
+from .linear_state_manager import LinearStateManager
+from .manager import CacheManager
 from .group import CacheGroup, group_layers
 from .plan import CachePlan, CacheTensor
 from .pool import CachePool
@@ -11,4 +15,6 @@ __all__ = [
     "CacheSpec", "FullAttentionSpec", "StateTensorSpec", "LinearStateSpec",
     "CacheGroup", "group_layers", "CacheTensor", "CachePlan", "CachePool",
     "KVCacheBlock", "FreeBlockQueue", "BlockAllocator", "StateAllocator",
+    "CacheAllocation", "CacheCoordinator", "CacheManager",
+    "FullAttentionManager", "LinearStateManager",
 ]

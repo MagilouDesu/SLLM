@@ -1,4 +1,4 @@
-"""静态规划。除 shape 和 stride 外，容量及地址均以字节表示。"""
+"""静态规划。组容量按块或槽计，存储大小及偏移以字节表示。"""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -60,6 +60,7 @@ class CacheTensor:
 @dataclass(frozen=True)
 class CachePlan:
     groups: tuple[CacheGroup, ...]
+    capacities: dict[str, int]
     tensors: tuple[CacheTensor, ...]
     pool_sizes: tuple[int, ...]  # 每池字节数，不含设备分配器自身的额外开销。
     alignment_bytes: int
@@ -128,7 +129,7 @@ class CachePlan:
 
         if cfg.cache_memory_bytes is not None and sum(sizes) > cfg.cache_memory_bytes:
             raise ValueError(f"缓存需要 {sum(sizes)} 字节，超过 cache_memory_bytes")
-        return cls(tuple(groups), tuple(tensors), tuple(sizes), alignment, kv_layout)
+        return cls(tuple(groups), dict(capacities), tuple(tensors), tuple(sizes), alignment, kv_layout)
 
     def __post_init__(self) -> None:
         # 规划按池内地址递增排列，线性检查即可拦住重叠、越界和重复映射。
