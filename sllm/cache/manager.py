@@ -1,15 +1,107 @@
 """请求级缓存入口。调用方保证活动 request_id 唯一，并在执行成功后提交进度。"""
 
-from sllm.config._validation import integer
-from sllm.engine.sequence import Sequence
+from dataclasses import dataclass
 
-from .coordinator import CacheAllocation, CacheCoordinator
+from sllm.config import CacheConfig
+from sllm.config._validation import integer
+from sllm.engine.sequence import Sequence, SequenceStatus
+
+from .coordinator import CacheAllocation, CacheCoordinator, PrefixCacheHit
 from .plan import CachePlan
+from .pool import CachePool
+from .prefix_hash import PrefixIdentity, hash_steps
+
+
+@dataclass(slots=True)
+class _KVProgress:
+    """只为启用 KV 复用的请求追踪摘要和提交边界，防止越过未计算的区间。"""
+    seq: Sequence
+    key: bytes | None  # 最近完整基础段的摘要，None 表示本请求禁止复用。
+    committed: int
+    pending: CacheAllocation | None
 
 
 class CacheManager:
-    def __init__(self, plan: CachePlan) -> None:
-        self.coordinator = CacheCoordinator(plan)
+    def __init__(self, plan: CachePlan, config: CacheConfig | None = None,
+                 pool: CachePool | None = None) -> None:
+        self.config = config or CacheConfig()
+        self.coordinator = CacheCoordinator(plan, pool)
+        if pool is not None and pool.plan != plan:
+            raise ValueError("CachePool 与 CachePlan 不匹配")
+        # 混合模型不能只恢复 KV。保留用户配置，按实际计划决定本实例是否启用。
+        self.prefix_enabled = (
+            self.config.enable_prefix_caching
+            and bool(self.coordinator.kv_groups)
+            and not self.coordinator.state_groups
+        )
+        self._progress: dict[str, _KVProgress] = {}
+        self.admissions = self.hits = self.reused_tokens = 0
+
+    def _root(self, identity: PrefixIdentity) -> bytes | None:
+        return identity.root() if self.prefix_enabled else None
+
+    def lookup(self, seq: Sequence, identity: PrefixIdentity) -> PrefixCacheHit:
+        """查询数据命中，不占用资源。显式传 PrefixIdentity() 表示纯文本。"""
+        return self.coordinator.lookup(seq, self._root(identity))
+
+    def plan_admission(self, seq: Sequence, limit: int,
+                       identity: PrefixIdentity) -> tuple[PrefixCacheHit, int]:
+        integer("limit", limit, 0)
+        return self.coordinator.admission(seq, self._root(identity), limit)
+
+    def admit(self, seq: Sequence, limit: int, identity: PrefixIdentity) -> CacheAllocation | None:
+        """首次/抢占后采用前缀并预留最多 limit 个输入。成功后调用者才可 start(result.start)。"""
+        integer("limit", limit)
+        rid = seq.request_id
+        if seq.status != SequenceStatus.WAITING or self.coordinator.is_bound(rid):
+            raise RuntimeError("需要尚未绑定缓存的等待请求")
+        root = self._root(identity)
+        hit, count = self.coordinator.admission(seq, root, limit)
+        if not count:
+            return None
+        start = hit.cached_tokens
+        result = self.coordinator.allocate(rid, start, count, hit)
+        if self.prefix_enabled:
+            self._progress[rid] = _KVProgress(seq, hit.key or root, start, result)
+        self.admissions += 1
+        self.hits += int(start > 0)
+        self.reused_tokens += start
+        return result
+
+    def commit(self, seq: Sequence, allocation: CacheAllocation) -> None:
+        """只接受执行成功、已 complete_step 的当前轮次。失败时调用 free 丢弃活动状态。"""
+        if not self.prefix_enabled:
+            return
+        rid = seq.request_id
+        progress = self._progress.get(rid)
+        end = seq.num_computed_tokens
+        if (progress is None or progress.seq is not seq or progress.pending is not allocation
+                or allocation.end != end or allocation.start != progress.committed
+                or seq.status == SequenceStatus.CANCELLED):
+            raise RuntimeError("缓存提交与已执行区间不匹配")
+        c = self.coordinator
+        if progress.key is not None:
+            for pos, key in hash_steps(seq, progress.key, progress.committed, end, c.stride):
+                for kv in c.kv_groups.values():
+                    kv.publish(rid, pos, key)
+                progress.key = key
+        progress.committed = end
+        progress.pending = None
+
+    def stats(self) -> dict:
+        c = self.coordinator
+        return dict(
+            prefix_enabled=self.prefix_enabled, admissions=self.admissions,
+            hits=self.hits, reused_tokens=self.reused_tokens,
+            states={gid: dict(total=g.allocator.num_slots, active=len(g.req_to_slot),
+                              free=g.allocator.num_free_slots) for gid, g in c.state_groups.items()},
+            kv={gid: dict(free=g.allocator.num_free_blocks, total=g.allocator.num_blocks,
+                          keys=len(g.allocator.cached)) for gid, g in c.kv_groups.items()},
+        )
+
+    def clear_cache(self) -> None:
+        if self.prefix_enabled:
+            self.coordinator.clear_cache()
 
     def get_max_schedulable_tokens(self, seq: Sequence, limit: int) -> int:
         integer("limit", limit, 0)
@@ -32,7 +124,15 @@ class CacheManager:
         integer("num_scheduled_tokens", num_scheduled_tokens)
         if seq.is_finished or num_scheduled_tokens > seq.num_uncomputed_tokens:
             raise ValueError("请求已结束或计划数量超过待计算 Token 数")
-        return self.coordinator.allocate(seq.request_id, seq.num_computed_tokens, num_scheduled_tokens)
+        if not self.prefix_enabled:
+            return self.coordinator.allocate(seq.request_id, seq.num_computed_tokens, num_scheduled_tokens)
+
+        p = self._progress.get(seq.request_id)
+        if (p is None or p.seq is not seq or p.pending is not None
+                or p.committed != seq.num_computed_tokens or seq.status != SequenceStatus.RUNNING):
+            raise RuntimeError("开启前缀缓存时先 admit，每轮成功后须 commit")
+        p.pending = self.coordinator.allocate(seq.request_id, p.committed, num_scheduled_tokens)
+        return p.pending
 
     def get_block_ids(self, request_id: str) -> dict[str, list[int]]:
         """显式查询才复制完整块表；未持有资源时返回空字典。"""
@@ -49,5 +149,6 @@ class CacheManager:
         return self.coordinator.kv_groups[group_id].map_position(request_id, position)
 
     def free(self, request_id: str) -> None:
-        """结束、取消、抢占共用。未分配或已释放的请求无需处理。"""
+        """结束、取消、失败和抢占统一归还资源，仅已发布的完整 KV 块仍可命中。"""
         self.coordinator.free(request_id)
+        self._progress.pop(request_id, None)

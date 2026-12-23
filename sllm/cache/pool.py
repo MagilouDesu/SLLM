@@ -21,6 +21,12 @@ class CachePool:
         self.plan = plan
         self.buffers = tuple(torch.empty(n, dtype=torch.uint8, device=device)
                              for n in plan.pool_sizes)
+        self.device = self.buffers[0].device if self.buffers else torch.device(device)
+        # 以实际分配设备为准。CPU 及无显式流的后端沿用自身的执行顺序。
+        backend = getattr(torch, self.device.type, None)
+        self._current_stream = (None if self.device.type == "cpu"
+                                else getattr(backend, "current_stream", None))
+        self._last_stream = self._current_stream(self.device) if self._current_stream else None
         self.views: dict[tuple[str, str], torch.Tensor] = {}
         for buffer in self.buffers:
             if buffer.device.type == "meta" or buffer.data_ptr() % plan.alignment_bytes:
@@ -30,3 +36,16 @@ class CachePool:
 
     def __getitem__(self, key: tuple[str, str]) -> torch.Tensor:
         return self.views[key]
+
+    def use_current_stream(self) -> None:
+        """串行交接整个池。执行层若在分配后另切流，须在读写已有视图前调用一次。"""
+        if self._current_stream is None:
+            return
+        stream = self._current_stream(self.device)
+        if stream == self._last_stream:
+            return
+        # 新流上的读写（包括复用旧槽）排在上一次访问之后。CPU 无需等待设备。
+        stream.wait_stream(self._last_stream)
+        for buffer in self.buffers:
+            buffer.record_stream(stream)  # 防止销毁池时底层存储被过早回收。
+        self._last_stream = stream

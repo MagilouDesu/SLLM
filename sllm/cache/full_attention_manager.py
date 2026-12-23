@@ -21,6 +21,25 @@ class FullAttentionManager:
         """end 是本轮不含末端的位置，Prefill 和 Decode 共用同一公式。"""
         return (end + self.block_size - 1) // self.block_size
 
+    def find(self, key: bytes) -> int | None:
+        copies = self.allocator.cached.get(key)
+        if not copies:
+            return None
+        # 优先共享仍在使用的副本，避免为重复 Hash 多占一个空闲块。
+        first = next(iter(copies))
+        if len(copies) == 1:
+            return first
+        return next((i for i in copies if self.allocator.blocks[i].ref_count), first)
+
+    def attach(self, request_id: str, ids: list[int]) -> None:
+        self.allocator.touch(ids)
+        self.req_to_blocks[request_id] = ids.copy()
+
+    def publish(self, request_id: str, end: int, key: bytes) -> None:
+        if end % self.block_size == 0:
+            block_id = self.req_to_blocks[request_id][end // self.block_size - 1]
+            self.allocator.publish(block_id, key)
+
     def extend(self, request_id: str, count: int) -> list[int]:
         """只追加缺少的块。增量与完整表使用不同列表，调用方可独立持有增量。"""
         ids = self.allocator.allocate(count)

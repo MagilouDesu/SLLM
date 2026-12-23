@@ -14,6 +14,7 @@ class KVCacheBlock:
 
     block_id: int
     ref_count: int = 0
+    block_hash: bytes | None = None  # 最后一个引用释放后，内容仍可命中。
     prev_free_block: KVCacheBlock | None = field(default=None, init=False, repr=False)
     next_free_block: KVCacheBlock | None = field(default=None, init=False, repr=False)
     # 所属队列使 remove 能在 O(1) 内拒绝其他组的节点。
@@ -116,6 +117,7 @@ class BlockAllocator:
         self.num_blocks = num_blocks
         self.blocks = [KVCacheBlock(i) for i in range(num_blocks)]
         self.free_block_queue = FreeBlockQueue(self.blocks)
+        self.cached: dict[bytes, dict[int, None]] = {}  # 同一前缀可有多份完整副本。
 
     @property
     def num_free_blocks(self) -> int:
@@ -132,8 +134,42 @@ class BlockAllocator:
     def allocate(self, count: int) -> list[int]:
         blocks = self.free_block_queue.popleft_n(count)
         for block in blocks:
+            self._evict(block)
             block.ref_count = 1
         return [block.block_id for block in blocks]
+
+    def publish(self, block_id: int, key: bytes) -> None:
+        block = self.blocks[block_id]
+        if not block.ref_count or block.block_hash is not None:
+            raise RuntimeError("只允许发布已持有且尚未发布的整块")
+        block.block_hash = key
+        self.cached.setdefault(key, {})[block_id] = None
+
+    def _evict(self, block: KVCacheBlock) -> None:
+        key = block.block_hash
+        if key is not None:
+            copies = self.cached[key]
+            del copies[block.block_id]
+            if not copies:
+                del self.cached[key]
+            block.block_hash = None
+
+    def clear_cache(self) -> None:
+        for block in self.free_block_queue:
+            self._evict(block)
+
+    def touch(self, block_ids: Sequence[int]) -> None:
+        """重新持有已命中的整块。与 retain 不同，允许从空闲队列重新激活。"""
+        if len(set(block_ids)) != len(block_ids):
+            raise ValueError("重复的缓存块")
+        for i in block_ids:
+            if not 0 <= i < self.num_blocks or self.blocks[i].block_hash is None:
+                raise ValueError("无效缓存块")
+        for i in block_ids:
+            block = self.blocks[i]
+            if block.ref_count == 0:
+                self.free_block_queue.remove(block)
+            block.ref_count += 1
 
     def _occupied(self, block_ids: Iterable[int]) -> list[KVCacheBlock]:
         """一个批次对每块只操作一次。先完成整批校验，避免后半段失败时部分提交。"""
