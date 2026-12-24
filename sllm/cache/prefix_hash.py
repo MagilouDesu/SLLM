@@ -29,3 +29,18 @@ def hash_steps(tokens: Sequence | list[int], parent: bytes, start: int,
         chunk = tokens[pos - stride:pos]
         parent = sha256(parent + pack(f">{stride}q", *chunk)).digest()
         yield pos, parent
+
+
+def cached_hash_steps(seq: Sequence, hashes: list[bytes], start: int,
+                      end: int, stride: int) -> Iterator[tuple[int, bytes]]:
+    """hashes[0] 是身份根，hashes[i] 覆盖前 i 个基础段。遇到缺页时调用方可提前停止。"""
+    known = len(hashes) - 1
+    first, last = start // stride, end // stride
+    if first > known:
+        raise RuntimeError("前缀摘要链不连续")
+    for i in range(first + 1, min(known, last) + 1):
+        yield i * stride, hashes[i]
+    if last > known:
+        for pos, key in hash_steps(seq, hashes[-1], known * stride, end, stride):
+            hashes.append(key)
+            yield pos, key

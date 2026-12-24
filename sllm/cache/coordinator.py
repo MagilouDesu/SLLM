@@ -9,7 +9,7 @@ from .full_attention_manager import FullAttentionManager
 from .linear_state_manager import LinearStateManager
 from .plan import CachePlan
 from .pool import CachePool
-from .prefix_hash import hash_steps
+from .prefix_hash import cached_hash_steps
 from .spec import FullAttentionSpec, LinearStateSpec
 
 
@@ -57,14 +57,16 @@ class CacheCoordinator:
         return (any(request_id in g.req_to_blocks for g in self.kv_groups.values())
                 or any(request_id in g.req_to_slot for g in self.state_groups.values()))
 
-    def lookup(self, seq: Sequence, root: bytes | None) -> PrefixCacheHit:
+    def lookup(self, seq: Sequence, root: bytes | list[bytes] | None) -> PrefixCacheHit:
         """只复用所有 KV 组连续命中的整页，至少留下一个输入获得 logits。"""
         if root is None or self.state_groups:
             return PrefixCacheHit()
+        # 直接传身份根时只做一次性查询。CacheManager 传入可增量扩展的摘要链。
+        hashes = [root] if isinstance(root, bytes) else root
         tables = {gid: [] for gid in self.kv_groups}
         limit = (len(seq) - 1) // self.boundary * self.boundary
         best, digest = 0, None
-        for pos, key in hash_steps(seq, root, 0, limit, self.stride):
+        for pos, key in cached_hash_steps(seq, hashes, 0, limit, self.stride):
             for gid, kv in self.kv_groups.items():
                 if pos % kv.block_size:
                     continue
@@ -84,7 +86,8 @@ class CacheCoordinator:
             del tables[gid][best // kv.block_size:]
         return PrefixCacheHit(best, digest, tables)
 
-    def admission(self, seq: Sequence, root: bytes | None, limit: int) -> tuple[PrefixCacheHit, int]:
+    def admission(self, seq: Sequence, root: bytes | list[bytes] | None,
+                  limit: int) -> tuple[PrefixCacheHit, int]:
         hit = self.lookup(seq, root)
         count = min(limit, len(seq) - hit.cached_tokens)
         if not hit.cached_tokens:

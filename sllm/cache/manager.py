@@ -1,6 +1,7 @@
 """请求级缓存入口。调用方保证活动 request_id 唯一，并在执行成功后提交进度。"""
 
 from dataclasses import dataclass
+from weakref import WeakKeyDictionary
 
 from sllm.config import CacheConfig
 from sllm.config._validation import integer
@@ -9,15 +10,14 @@ from sllm.engine.sequence import Sequence, SequenceStatus
 from .coordinator import CacheAllocation, CacheCoordinator, PrefixCacheHit
 from .plan import CachePlan
 from .pool import CachePool
-from .prefix_hash import PrefixIdentity, hash_steps
+from .prefix_hash import PrefixIdentity, cached_hash_steps
 
 
 @dataclass(slots=True)
 class _KVProgress:
-    """只为启用 KV 复用的请求追踪摘要和提交边界，防止越过未计算的区间。"""
+    """持有准入时的摘要链和在途预留。计算进度只读 Sequence。"""
     seq: Sequence
-    key: bytes | None  # 最近完整基础段的摘要，None 表示本请求禁止复用。
-    committed: int
+    hashes: list[bytes] | None
     pending: CacheAllocation | None
 
 
@@ -42,20 +42,33 @@ class CacheManager:
         self.max_state_requests = min(
             (plan.capacities[gid] for gid in self.coordinator.state_groups), default=None
         )
+        # 等待请求取消时可能不会调用 free。以对象为弱键，值不能反向引用请求。
+        self._hashes: WeakKeyDictionary[Sequence, tuple[PrefixIdentity, list[bytes] | None]] = WeakKeyDictionary()
         self._progress: dict[str, _KVProgress] = {}
         self.admissions = self.hits = self.reused_tokens = 0
 
-    def _root(self, identity: PrefixIdentity) -> bytes | None:
-        return identity.root() if self.prefix_enabled else None
+    def _prefix_hashes(self, seq: Sequence, identity: PrefixIdentity) -> list[bytes] | None:
+        if not self.prefix_enabled:
+            return None
+        cached = self._hashes.get(seq)
+        if cached is not None and cached[0] == identity:
+            return cached[1]
+
+        root = identity.root()
+        hashes = [root] if root is not None else None
+        # 只保留一个身份。运行期间的其他身份查询不能替换正在提交的链。
+        if seq.status == SequenceStatus.WAITING:
+            self._hashes[seq] = (identity, hashes)
+        return hashes
 
     def lookup(self, seq: Sequence, identity: PrefixIdentity) -> PrefixCacheHit:
         """查询数据命中，不占用资源。显式传 PrefixIdentity() 表示纯文本。"""
-        return self.coordinator.lookup(seq, self._root(identity))
+        return self.coordinator.lookup(seq, self._prefix_hashes(seq, identity))
 
     def plan_admission(self, seq: Sequence, limit: int,
                        identity: PrefixIdentity) -> tuple[PrefixCacheHit, int]:
         integer("limit", limit, 0)
-        return self.coordinator.admission(seq, self._root(identity), limit)
+        return self.coordinator.admission(seq, self._prefix_hashes(seq, identity), limit)
 
     def admit(self, seq: Sequence, limit: int, identity: PrefixIdentity, *,
               allow_partial: bool = True) -> CacheAllocation | None:
@@ -64,14 +77,14 @@ class CacheManager:
         rid = seq.request_id
         if seq.status != SequenceStatus.WAITING or self.coordinator.is_bound(rid):
             raise RuntimeError("需要尚未绑定缓存的等待请求")
-        root = self._root(identity)
-        hit, count = self.coordinator.admission(seq, root, limit)
+        hashes = self._prefix_hashes(seq, identity)
+        hit, count = self.coordinator.admission(seq, hashes, limit)
         if not count or (not allow_partial and hit.cached_tokens + count < len(seq)):
             return None
         start = hit.cached_tokens
         result = self.coordinator.allocate(rid, start, count, hit)
         if self.prefix_enabled:
-            self._progress[rid] = _KVProgress(seq, hit.key or root, start, result)
+            self._progress[rid] = _KVProgress(seq, hashes, result)
         self.admissions += 1
         self.hits += int(start > 0)
         self.reused_tokens += start
@@ -83,18 +96,16 @@ class CacheManager:
             return
         rid = seq.request_id
         progress = self._progress.get(rid)
-        end = seq.num_computed_tokens
-        if (progress is None or progress.seq is not seq or progress.pending is not allocation
-                or allocation.end != end or allocation.start != progress.committed
+        if (progress is None or progress.seq is not seq or progress.pending is None
+                or progress.pending is not allocation or allocation.end != seq.num_computed_tokens
                 or seq.status == SequenceStatus.CANCELLED):
             raise RuntimeError("缓存提交与已执行区间不匹配")
         c = self.coordinator
-        if progress.key is not None:
-            for pos, key in hash_steps(seq, progress.key, progress.committed, end, c.stride):
+        if progress.hashes is not None:
+            # 查询过的摘要不代表 KV 已写入。只发布本次成功计算跨过的整页。
+            for pos, key in cached_hash_steps(seq, progress.hashes, allocation.start, allocation.end, c.stride):
                 for kv in c.kv_groups.values():
                     kv.publish(rid, pos, key)
-                progress.key = key
-        progress.committed = end
         progress.pending = None
 
     def stats(self) -> dict:
@@ -148,9 +159,9 @@ class CacheManager:
 
         p = self._progress.get(seq.request_id)
         if (p is None or p.seq is not seq or p.pending is not None
-                or p.committed != seq.num_computed_tokens or seq.status != SequenceStatus.RUNNING):
+                or seq.status != SequenceStatus.RUNNING):
             raise RuntimeError("开启前缀缓存时先 admit，每轮成功后须 commit")
-        p.pending = self.coordinator.allocate(seq.request_id, p.committed, num_scheduled_tokens)
+        p.pending = self.coordinator.allocate(seq.request_id, seq.num_computed_tokens, num_scheduled_tokens)
         return p.pending
 
     def get_block_ids(self, request_id: str) -> dict[str, list[int]]:
@@ -170,4 +181,7 @@ class CacheManager:
     def free(self, request_id: str) -> None:
         """结束、取消、失败和抢占统一归还资源，仅已发布的完整 KV 块仍可命中。"""
         self.coordinator.free(request_id)
-        self._progress.pop(request_id, None)
+        progress = self._progress.pop(request_id, None)
+        # 抢占时仍是 RUNNING，保留与完整 Token 历史对应的摘要，恢复时重新查块。
+        if progress is not None and progress.seq.is_finished:
+            self._hashes.pop(progress.seq, None)
