@@ -34,6 +34,14 @@ class CacheManager:
             and bool(self.coordinator.kv_groups)
             and not self.coordinator.state_groups
         )
+        # 单请求可保留的完整历史上限。只有线性状态时不受 KV 容量限制。
+        self.max_history_tokens = min(
+            (kv.block_size * plan.capacities[gid]
+             for gid, kv in self.coordinator.kv_groups.items()), default=None
+        )
+        self.max_state_requests = min(
+            (plan.capacities[gid] for gid in self.coordinator.state_groups), default=None
+        )
         self._progress: dict[str, _KVProgress] = {}
         self.admissions = self.hits = self.reused_tokens = 0
 
@@ -49,15 +57,16 @@ class CacheManager:
         integer("limit", limit, 0)
         return self.coordinator.admission(seq, self._root(identity), limit)
 
-    def admit(self, seq: Sequence, limit: int, identity: PrefixIdentity) -> CacheAllocation | None:
-        """首次/抢占后采用前缀并预留最多 limit 个输入。成功后调用者才可 start(result.start)。"""
+    def admit(self, seq: Sequence, limit: int, identity: PrefixIdentity, *,
+              allow_partial: bool = True) -> CacheAllocation | None:
+        """重新查询后再准入。无分块名额时，必须能一次处理整个未命中后缀。"""
         integer("limit", limit)
         rid = seq.request_id
         if seq.status != SequenceStatus.WAITING or self.coordinator.is_bound(rid):
             raise RuntimeError("需要尚未绑定缓存的等待请求")
         root = self._root(identity)
         hit, count = self.coordinator.admission(seq, root, limit)
-        if not count:
+        if not count or (not allow_partial and hit.cached_tokens + count < len(seq)):
             return None
         start = hit.cached_tokens
         result = self.coordinator.allocate(rid, start, count, hit)
@@ -102,6 +111,16 @@ class CacheManager:
     def clear_cache(self) -> None:
         if self.prefix_enabled:
             self.coordinator.clear_cache()
+
+    def can_relieve(self, blocked: Sequence, victim_id: str) -> bool:
+        """仅抢占时检查。释放候选请求能否给受阻组归还至少一个独占块？"""
+        for kv in self.coordinator.kv_groups.values():
+            if kv.available_tokens(blocked.request_id, blocked.num_computed_tokens):
+                continue
+            blocks = kv.allocator.blocks
+            if any(blocks[i].ref_count == 1 for i in reversed(kv.req_to_blocks[victim_id])):
+                return True
+        return False
 
     def get_max_schedulable_tokens(self, seq: Sequence, limit: int) -> int:
         integer("limit", limit, 0)

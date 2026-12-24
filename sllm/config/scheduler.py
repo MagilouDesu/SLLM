@@ -23,10 +23,13 @@ class SchedulerConfig:
     max_waiting_requests: int | None = None
     # 是否重叠调度和执行。默认同步便于调试，与连续合批无关。
     async_scheduling: bool = False
+    # 跨轮保留的部分 Prefill 上限。实际还受 max_num_seqs 限制。
+    max_num_partial_prefills: int = 4
 
     def __post_init__(self) -> None:
         integer("max_num_seqs", self.max_num_seqs)
         integer("max_num_batched_tokens", self.max_num_batched_tokens)
+        integer("max_num_partial_prefills", self.max_num_partial_prefills)
         flags(enable_chunked_prefill=self.enable_chunked_prefill,
               enable_mixed_batch=self.enable_mixed_batch, async_scheduling=self.async_scheduling)
         choice("policy", self.policy, "fcfs", "priority")
